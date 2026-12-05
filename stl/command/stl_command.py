@@ -1,50 +1,54 @@
 import json
 import logging
 import os
+import re
 import sys
-
-from elasticsearch import Elasticsearch
-from elastic_transport import ConnectionError
+from datetime import date, timedelta
 from logging import Logger
 
-from stl.endpoint.calendar import Calendar, Pricing
-from stl.endpoint.explore import Explore
-from stl.endpoint.pdp import Pdp
-from stl.endpoint.reviews import Reviews
+from stl import summary as summary_mod
+from stl.listing import occupancy
+from stl.market import charlotte
+from stl.market.charlotte import BoundingBox
 from stl.persistence.csv import Csv
-from stl.persistence.elastic import Elastic
-from stl.persistence import PersistenceInterface
-from stl.scraper.airbnb_scraper import AirbnbSearchScraper, AirbnbCalendarScraper, AirbnbScraperInterface
+from stl.scraper.airbnb_scraper import AirbnbClient, AirbnbSearchScraper
 
 
 class StlCommand:
-    """Short-Term Listings (STL) Scraper
+    """CLT Scraper: Charlotte, NC short-term rental comps from Airbnb
 
 Usage:
-    stl.py search <query> [--checkin=<checkin> --checkout=<checkout> [--priceMin=<priceMin>] [--priceMax=<priceMax>]] \
-[--roomTypes=<roomTypes>] [--storage=<storage>] [-v|--verbose]
-    stl.py calendar (<listingId> | --all) [--updated=<updated>]
-    stl.py pricing <listingId> --checkin=<checkin> --checkout=<checkout>
-    stl.py data <listingId>
+    stl.py search [<query>] [--market=<market>] [--area=<area>] [--bbox=<bbox>]
+                  [--checkin=<checkin> --checkout=<checkout>] [--priceMin=<priceMin>] [--priceMax=<priceMax>]
+                  [--bedrooms=<bedrooms>] [--roomType=<roomType>] [--details] [--no-calendar]
+                  [--limit=<limit>] [--out=<out>] [--currency=<currency>] [-v|--verbose]
+    stl.py calendar <listingId> [--currency=<currency>] [-v|--verbose]
+    stl.py summary <csv> [--bedrooms=<bedrooms>] [--area=<area>] [--all-areas]
+    stl.py areas
+    stl.py (-h | --help)
 
 Arguments:
-    <query>          The query string to search (e.g. "San Diego, CA")
-    <listingId>      The listing id
+    <query>          Optional place to search instead of Charlotte, e.g. "Asheville, NC" (looked up on OpenStreetMap)
+    <listingId>      An Airbnb listing id (the number in airbnb.com/rooms/<id>)
+    <csv>            A CSV written by the search command
 
 Options:
-    --checkin=<checkin>    Check-in date, e.g. "2023-06-01"
-    --checkout=<checkout>  Check-out date, e.g. "2023-06-30"
-    --priceMin=<priceMin>  Minimum nightly or monthly price
-    --priceMax=<priceMax>  Maximum nightly or monthly price
-    --updated=<updated>    Only update listings not updated in given period. Prevents updating listings that have been \
-recently updated. [default: 1d]
-    --all                  Update calendar for all listings (requires Elasticsearch backend)
-
-Global Options:
-    --currency=<currency>  "USD", "EUR", etc. (default: USD)
-    --source=<source>      Only allows "airbnb" [default: airbnb]
-    --storage=<storage>    csv or elasticsearch (default: csv)
-    -v, --verbose          Verbose logging output
+    --market=<market>      charlotte (city) or mecklenburg (whole county) [default: charlotte]
+    --area=<area>          One Charlotte area only, e.g. "Plaza Midwood" (see: stl.py areas)
+    --bbox=<bbox>          Custom box "ne_lat,ne_lng,sw_lat,sw_lng"; overrides market, area and query
+    --checkin=<checkin>    Check-in date for the price quote, e.g. "2027-01-14" (default: 28 days out)
+    --checkout=<checkout>  Check-out date (default: 3 nights after check-in)
+    --priceMin=<priceMin>  Minimum price
+    --priceMax=<priceMax>  Maximum price
+    --bedrooms=<bedrooms>  Only listings with exactly this many bedrooms
+    --roomType=<roomType>  "Entire home/apt", "Private room", or "any" (default: SEARCH_ROOMTYPE or entire home)
+    --details              Open each listing page too: fills bedrooms, baths, guests, superhost. Slower.
+    --no-calendar          Skip the availability calendar (no occupancy or revenue estimate). Faster.
+    --limit=<limit>        Stop after this many listings
+    --out=<out>            CSV path (default: <market or area>_<date>.csv)
+    --currency=<currency>  USD, EUR, etc. (default: SEARCH_CURRENCY or USD)
+    --all-areas            In summary, group all areas together by bedroom count
+    -v, --verbose          Show progress
 """
 
     def __init__(self, args: dict):
@@ -53,115 +57,99 @@ Global Options:
 
     @staticmethod
     def __get_logger(is_verbose: bool) -> Logger:
-        """Configure and get logger instance."""
         logging.basicConfig(
             level=logging.INFO if is_verbose else logging.WARNING,
             format='%(asctime)s [%(levelname)s] %(message)s',
             handlers=[logging.StreamHandler(sys.stdout)]
         )
-        return logging.getLogger(__class__.__module__.lower())
+        return logging.getLogger('stl')
 
-    def execute(self):
-        project_path = os.path.dirname(os.path.realpath('{}/../../'.format(__file__)))
-        currency = self.__args.get('--currency') or os.getenv('SEARCH_CURRENCY', 'USD')
-        if self.__args.get('search'):
-            query = self.__args['<query>']
-            persistence = self.__create_persistence(project_path, query)
-            scraper = self.__create_scraper('search', persistence, currency)
-            params = self.__get_search_params()
-            scraper.run(query, params)
+    def execute(self, client=None):
+        args = self.__args
+        currency = args.get('--currency') or os.getenv('SEARCH_CURRENCY', 'USD')
 
-        elif self.__args.get('calendar'):
-            if self.__args.get('--all') and self.__args.get('--storage') == 'csv':
-                self.__logger.critical('"csv" storage backend not supported in combination with "--all" option.')
-                exit(1)
-            persistence = self.__create_persistence(project_path)
-            scraper = self.__create_scraper('calendar', persistence, currency)
-            source = 'elasticsearch' if self.__args.get('--all') else self.__args['<listingId>']
-            scraper.run(source, self.__args.get('--updated'))
+        if args.get('areas'):
+            for name, (lat, lng) in charlotte.AREAS.items():
+                print('{:<22} {:.4f}, {:.4f}'.format(name, lat, lng))
+            return
 
-        elif self.__args.get('data'):
-            pdp = Pdp(os.getenv('AIRBNB_API_KEY'), currency, self.__logger)
-            print(json.dumps(pdp.get_raw_listing(self.__args.get('<listingId>'))))
+        if args.get('summary'):
+            rows = summary_mod.load(args['<csv>'])
+            bedrooms = int(args['--bedrooms']) if args.get('--bedrooms') else None
+            summary_mod.print_table(summary_mod.summarize(
+                rows, bedrooms=bedrooms, area=args.get('--area'), by_area=not args.get('--all-areas')))
+            return
 
-        elif self.__args.get('pricing'):
-            listing_id = self.__args.get('<listingId>')
-            checkin = self.__args.get('--checkin')
-            checkout = self.__args.get('--checkout')
-            pricing = Pricing(os.getenv('AIRBNB_API_KEY'), currency, self.__logger)
-            total = pricing.get_pricing(checkin, checkout, listing_id)
-            print('https://www.airbnb.com/rooms/{} - {} to {}: {}'.format(listing_id, checkin, checkout, total))
+        client = client or AirbnbClient(currency=currency, proxy_url=os.getenv('PROXY_URL', ''))
 
-        else:
-            raise RuntimeError('ERROR: Unexpected command:\n{}'.format(*self.__args))
+        if args.get('calendar'):
+            print(json.dumps(occupancy(client.calendar(args['<listingId>'])), indent=2))
+            return
 
-    def __create_scraper(
-            self,
-            scraper_type: str,
-            persistence: PersistenceInterface,
-            currency: str
-    ) -> AirbnbScraperInterface:
-        """Create scraper of given type using given parameters."""
-        api_key = os.getenv('AIRBNB_API_KEY')
-        if scraper_type == 'search':
-            explore = Explore(api_key, currency, self.__logger)
-            pdp = Pdp(api_key, currency, self.__logger)
-            reviews = Reviews(api_key, currency, self.__logger)
-            return AirbnbSearchScraper(explore, pdp, reviews, persistence, self.__logger)
-        elif scraper_type == 'calendar':
-            pricing = Pricing(api_key, currency, self.__logger)
-            calendar = Calendar(api_key, currency, self.__logger, pricing)
-            return AirbnbCalendarScraper(calendar, persistence, self.__logger)
-        else:
-            raise RuntimeError('Unknown scraper type: %s' % scraper_type)
-
-    def __create_persistence(self, project_path: str = None, query: str = None) -> PersistenceInterface:
-        """Create persistence layer - either CSV or Elasticsearch."""
-        storage_type = self.__args.get('--storage') or os.getenv('STORAGE_TYPE')
-        if storage_type == 'elasticsearch':
-            es_params = {
-                'hosts':      os.getenv('ELASTIC_HOSTS'),
-                'basic_auth': (os.getenv('ELASTIC_USERNAME'), os.getenv('ELASTIC_PASSWORD')),
+        if args.get('search'):
+            box, label = self.__resolve_box()
+            checkin, checkout = self.__dates()
+            room_type = args.get('--roomType') or os.getenv('SEARCH_ROOMTYPE') or 'Entire home/apt'
+            filters = {
+                'place_type': '' if room_type.lower() == 'any' else room_type,
+                'price_min':  args.get('--priceMin'),
+                'price_max':  args.get('--priceMax'),
             }
-            if os.getenv('ELASTIC_CA_CERT'):
-                es_params['ca_certs'] = os.getenv('ELASTIC_CA_CERT')
-            else:
-                es_params['verify_certs'] = False
-            persistence = Elastic(Elasticsearch(**es_params), os.getenv('ELASTIC_INDEX'))
+            bedrooms = int(args['--bedrooms']) if args.get('--bedrooms') else None
+            if bedrooms:
+                filters['min_bedrooms'] = bedrooms
+
+            scraper = AirbnbSearchScraper(client, self.__logger)
+            rows = scraper.run(
+                box, checkin, checkout,
+                filters=filters,
+                with_calendar=not args.get('--no-calendar'),
+                with_details=bool(args.get('--details')),
+                bedrooms=bedrooms,
+                area=args.get('--area') if label == 'area' else None,
+                limit=int(args['--limit']) if args.get('--limit') else None,
+            )
+            if not rows:
+                self.__logger.warning('No listings found.')
+            out = args.get('--out') or '{}_{}.csv'.format(self.__slug(), date.today().isoformat())
+            Csv(out).save(label, rows)
+            print('Saved {} listings to {}'.format(len(rows), out))
+            return
+
+        raise RuntimeError('Unexpected command: {}'.format(args))
+
+    def __resolve_box(self) -> tuple[BoundingBox, str]:
+        """Pick the search box. Precedence: --bbox, --area, <query>, --market."""
+        args = self.__args
+        if args.get('--bbox'):
+            parts = [float(p) for p in args['--bbox'].split(',')]
+            if len(parts) != 4:
+                raise SystemExit('--bbox needs four numbers: ne_lat,ne_lng,sw_lat,sw_lng')
+            return BoundingBox(*parts), 'bbox'
+        if args.get('--area'):
             try:
-                persistence.create_index_if_not_exists(os.getenv('ELASTIC_INDEX'))
-            except ConnectionError as e:
-                self.__logger.critical(e.message + '\nCould not connect to elasticsearch.')
-                exit(1)
-        else:  # assume csv
-            csv_path = os.path.join(project_path, '{}.csv'.format(query))
-            persistence = Csv(csv_path)
+                return charlotte.area_box(args['--area']), 'area'
+            except KeyError:
+                raise SystemExit('Unknown area "{}". Run: stl.py areas'.format(args['--area']))
+        query = (args.get('<query>') or '').strip()
+        if query and not re.match(r'^charlotte\b', query, re.I):
+            from stl.geo import geocode_bbox
+            return geocode_bbox(query), 'query'
+        market = (args.get('--market') or charlotte.DEFAULT_MARKET).lower()
+        if market not in charlotte.MARKETS:
+            raise SystemExit('Unknown market "{}". Use one of: {}'.format(market, ', '.join(charlotte.MARKETS)))
+        return charlotte.MARKETS[market], market
 
-        return persistence
+    def __dates(self) -> tuple[str, str]:
+        args = self.__args
+        if args.get('--checkin') and args.get('--checkout'):
+            return args['--checkin'], args['--checkout']
+        start = date.today() + timedelta(days=28)
+        return start.isoformat(), (start + timedelta(days=3)).isoformat()
 
-    def __get_search_params(self) -> dict:
-        """Get search parameters: roomTypes, checkin, checkout, priceMin, priceMax."""
-        params = {}
-        room_types = self.__get_list_arg('roomTypes')
-        if room_types:
-            params['roomTypes'] = room_types
-
-        if self.__args.get('--checkin'):
-            params['checkin'] = self.__args['--checkin']
-            params['checkout'] = self.__args['--checkout']
-
-        if self.__args.get('--priceMax'):
-            params['priceMax'] = self.__args['--priceMax']
-
-        if self.__args.get('--priceMin'):
-            params['priceMin'] = self.__args['--priceMin']
-
-        return params
-
-    def __get_list_arg(self, arg_name: str) -> list | None:
-        """Get CLI comma-separated list argument, fall back to config."""
-        arg_val = self.__args.get('--{}'.format(arg_name)) or os.getenv('SEARCH_{}'.format(arg_name.upper()), '')
-        if not arg_val:
-            return None
-
-        return list(filter(bool, map(str.strip, str(arg_val).split(','))))
+    def __slug(self) -> str:
+        args = self.__args
+        label = args.get('--area') or args.get('<query>') or args.get('--market') or charlotte.DEFAULT_MARKET
+        if args.get('--bbox'):
+            label = 'bbox'
+        return re.sub(r'[^a-z0-9]+', '-', label.lower()).strip('-')
