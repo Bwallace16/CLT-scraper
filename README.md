@@ -1,125 +1,109 @@
-# stl-scraper - Short-Term Listings Scraper
+# CLT Scraper
 
-Scrape short-term listings providers (Airbnb).
+Charlotte, NC short-term rental comps from Airbnb.
 
-Given a search query, e.g. "San Diego, CA" or "Rome, Italy", search Airbnb inventory and collect data on listings. Save
-results to a CSV file or Elasticsearch.
+Run one command and get a CSV of every entire-home Airbnb listing in Charlotte with the numbers that size up rental
+income: nightly price, bedrooms, neighborhood, how booked the calendar is, reviews, and a rough revenue estimate. Then
+summarize it by neighborhood and bedroom count to see what a house like yours could earn.
 
-## Notice
-
-This project is maintained on a best-effort basis; API changes may require updates.
-
-## Usage
-
-### Usage (basic installation)
+## Quick start
 
 ```shell
-# activate the virtual env
-. .venv/bin/activate
-
-# run the script
-./stl.py search "Madrid, Spain"
-```
-
-### Usage (advanced installation)
-```shell
-# spin up the containers
-docker compose up -d
-
-# ensure dependencies installed
-docker compose exec jupyter-scipy-notebook conda install --yes --file work/requirements.txt
-
-# run the script
-docker compose exec jupyter-scipy-notebook /opt/conda/bin/python work/stl.py search -v "Madrid, Spain"
-```
-
-
-## Options
-
-```
-Short-Term Listings (STL) Scraper
-
-Usage:
-    stl.py search <query> [--checkin=<checkin> --checkout=<checkout> 
-                  [--priceMin=<priceMin>] [--priceMax=<priceMax>]] 
-                  [--roomTypes=<roomTypes>] [--storage=<storage>] [-v|--verbose]
-    stl.py calendar (<listingId> | --all)
-    stl.py pricing <listingId> --checkin=<checkin> --checkout=<checkout>
-    stl.py data <listingId>
-
-Arguments:
-    <query>          The query string to search (e.g. "San Diego, CA")
-    <listingId>      The listing id
-
-Options:
-    --checkin=<checkin>    Check-in date, e.g. "2023-06-01"
-    --checkout=<checkout>  Check-out date, e.g. "2023-06-30"
-    --priceMin=<priceMin>  Minimum nightly or monthly price
-    --priceMax=<priceMax>  Maximum nightly or monthly price
-    --all                  Update calendar for all listings (requires Elasticsearch backend)
-
-Global Options:
-    --currency=<currency>  "USD", "EUR", etc. [default: USD]
-    --source=<source>      Only allows "airbnb" for now. [default: airbnb]
-```
-
-## Requirements
-
-- Python >= 3.10, or Docker Compose
-
-## Installation
-
-### Installation via pip (Option 1 - Basic)
-
-This option assumes you have Python >= 3.10 installed, and that you will manage dependencies using the python `venv` 
-module with `pip`. You can connect to your own instance of Elasticsearch. However, Elasticsearch is not required.
-
-```shell
-# create the config file
 cp .env.dist .env
-
-# create the virtual env
 python3 -m venv .venv
-
-# activate the virtual env
 . .venv/bin/activate
-
-# install dependencies in virtual env
 pip install -r requirements.txt
+
+# every entire-home listing in the City of Charlotte
+./stl.py search -v
+
+# what do 3 bedroom places in Plaza Midwood earn?
+./stl.py search --area "Plaza Midwood" --bedrooms 3 --details -v
+./stl.py summary plaza-midwood_2026-12-05.csv --bedrooms 3
 ```
 
-### Installation via docker compose (Option 2 - Advanced)
+Requires Python 3.10 or newer.
 
-This option uses docker compose to build:
+## Commands
 
-- `jupyter-scipy-notebook`: jupyter scipy notebook, python, conda
-- `setup` temporary container that configures elasticsearch & kibana security
-- `es01`: elasticsearch container
-- `kibana`: kibana container
+```
+stl.py search [<query>] [--market=<market>] [--area=<area>] [--bbox=<bbox>]
+              [--checkin=<checkin> --checkout=<checkout>] [--priceMin=<priceMin>] [--priceMax=<priceMax>]
+              [--bedrooms=<bedrooms>] [--roomType=<roomType>] [--details] [--no-calendar]
+              [--limit=<limit>] [--out=<out>] [--currency=<currency>] [-v|--verbose]
+stl.py calendar <listingId>
+stl.py summary <csv> [--bedrooms=<bedrooms>] [--area=<area>] [--all-areas]
+stl.py areas
+```
+
+**search** pulls listings and writes a CSV. With no arguments it searches the City of Charlotte.
+
+- `--market mecklenburg` widens it to the whole county (adds Huntersville, Cornelius, Davidson, Matthews, Mint Hill
+  and Pineville).
+- `--area "NoDa"` searches one neighborhood. `./stl.py areas` lists them.
+- `--bedrooms 3` keeps only 3 bedroom listings. Add `--details` so listings whose search card hides the bedroom count
+  are not dropped.
+- `--details` opens each listing page for bedrooms, baths, guests and superhost status. One extra request per listing,
+  so it is slower.
+- `--no-calendar` skips the availability calendar. Much faster, but you lose occupancy and revenue.
+- `--checkin` / `--checkout` set the stay used for the price quote. Default is a 3 night stay starting 28 days out.
+- `<query>` searches somewhere else instead, e.g. `./stl.py search "Asheville, NC"` (looked up on OpenStreetMap).
+  `--bbox ne_lat,ne_lng,sw_lat,sw_lng` sets an exact box.
+
+**calendar** prints the occupancy numbers for one listing id (the number in `airbnb.com/rooms/<id>`).
+
+**summary** reads a search CSV and prints medians by neighborhood and bedroom count: nightly price, 90 day occupancy,
+estimated annual revenue, reviews. `--all-areas` rolls every neighborhood together.
+
+## CSV columns
+
+| Column | What it is |
+|---|---|
+| `listing_id`, `url` | Airbnb id and link |
+| `area`, `area_km` | Nearest Charlotte neighborhood and the distance to its centre point |
+| `latitude`, `longitude` | Approximate location (Airbnb blurs it slightly) |
+| `property_type`, `room_type` | "Home", "Condo", etc. Room type is filled by `--details` |
+| `bedrooms`, `beds`, `bathrooms`, `guests` | From the search card, or the listing page with `--details` |
+| `nightly_price` | Price per night for the quoted stay, before fees and taxes |
+| `cleaning_fee` | When Airbnb shows it in search |
+| `search_checkin`, `search_checkout` | The stay the price was quoted for |
+| `rating`, `review_count`, `superhost`, `badges` | Guest signals. Review count is a decent proxy for how long and how busy a listing has been |
+| `booked_or_blocked_30d`, `booked_or_blocked_90d` | Nights unavailable in the next 30 and 90 days |
+| `occupancy_30d`, `occupancy_90d` | Those nights as a share. Left empty when the whole 90 days is closed (usually an inactive listing) |
+| `min_nights` | Most common minimum stay |
+| `est_revenue_next_30d` | `nightly_price` x nights unavailable in the next 30 days |
+| `est_annual_revenue` | `nightly_price` x `occupancy_90d` x 365 |
+| `name`, `scraped_at` | Listing title and when it was pulled |
+
+## Read the estimates with care
+
+- Airbnb's calendar doesn't say why a night is unavailable. A host blocking dates looks the same as a booking, so
+  occupancy and revenue here are an upper bound.
+- `est_annual_revenue` takes the next 90 days and stretches it to a year. Charlotte has busy stretches (summer, big
+  events, holidays) and slow ones, so run it a few times across the year before you lean on it.
+- Nightly price is one quote for one stay. Weekend and event pricing will differ.
+- Neighborhoods are tagged by nearest centre point within 4 km, not official boundaries. Anything farther out is
+  `Other`.
+
+## How it works
+
+Airbnb retired the `ExploreSearch` and `PdpPlatformSections` endpoints this project was built on, so the old code no
+longer returned data. Search, calendars and listing details now go through
+[pyairbnb](https://github.com/johnbalvin/pyairbnb), an actively maintained library that tracks Airbnb's current
+StaysSearch and calendar APIs. If Airbnb changes again, `pip install -U pyairbnb` is usually the fix.
+
+Charlotte presets and neighborhood centre points live in `stl/market/charlotte.py`. Edit that file to add areas or
+change the search boxes.
+
+## Tests
 
 ```shell
-# create the config file
-cp .env.dist .env
-
-# Create the containers
-docker compose up -d
-
-# Install project requirements
-docker compose exec jupyter-scipy-notebook conda install --yes --file work/requirements.txt
+python3 -m unittest discover -s tests
 ```
 
-## Using kibana
+The tests use canned data and make no network calls.
 
-You can directly view records in Elasticsearch by using Kibana.
+## Heads up
 
-1. Scrape some listings using above commands
-2. Browse to http://localhost:5601/app/management/kibana/dataViews (u: elastic / p: abc123)
-3. Click "Create new data view" on top right
-4. Use `short-term-listings` as name and index pattern
-5. Click "Save data view to Kibana"
-6. Click "Analytics > Discover" on the main menu, selecting the `short-term-listings` data view, and see JSON records
-
-## Troubleshooting
-
-- If using Elasticsearch, you may need to run `sudo sysctl -w vm.max_map_count=262144` on your host machine (see
-  https://www.elastic.co/guide/en/elasticsearch/reference/current/vm-max-map-count.html)
+Scraping Airbnb goes against its terms of service, and Airbnb can rate limit or block your IP. Keep runs modest, and
+for decisions with real money behind them, check the numbers against a paid data source such as AirDNA.

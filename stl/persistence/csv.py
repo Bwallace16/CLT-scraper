@@ -1,5 +1,6 @@
 import csv
 
+from stl.listing import FIELDS
 from stl.persistence import PersistenceInterface
 
 
@@ -10,6 +11,6 @@ class Csv(PersistenceInterface):
 
     def save(self, query: str, listings: list):
         with open(self.__csv_path, 'w', encoding='utf-8', newline='') as csvfile:
-            writer = csv.DictWriter(csvfile, fieldnames=listings[0].keys())
+            writer = csv.DictWriter(csvfile, fieldnames=FIELDS, extrasaction='ignore')
             writer.writeheader()
             writer.writerows(listings)
