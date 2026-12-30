@@ -1,7 +1,4 @@
 docopt==0.6.2
-elasticsearch==8.4.3
-geopy==2.3.0
-lxml==4.9.1
-pycountry==22.3.5
-python-dotenv==1.0.0
-requests==2.28.2
+geopy==2.4.1
+pyairbnb==2.2.10
+python-dotenv==1.0.1
